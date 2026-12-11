@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isCapacitorNative } from '../native/capacitorBridge';
 
 interface DocWithFullscreen extends Document {
   webkitFullscreenElement?: Element | null;
@@ -12,6 +13,7 @@ interface ElWithFullscreen extends HTMLElement {
 export function detectStandaloneApp(): boolean {
   if (typeof window === 'undefined') return false;
   return (
+    isCapacitorNative() ||
     window.matchMedia('(display-mode: fullscreen)').matches ||
     window.matchMedia('(display-mode: standalone)').matches ||
     (window.navigator as unknown as { standalone?: boolean }).standalone === true ||

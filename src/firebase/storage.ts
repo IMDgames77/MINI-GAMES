@@ -1,4 +1,10 @@
-import { signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {
   collection,
   doc,
@@ -21,8 +27,10 @@ import {
   sanitizeSaveData,
   type PlayerSaveData,
 } from '../game/rules';
+import { isCapacitorNative } from '../native/capacitorBridge';
 
 const LOCAL_STORAGE_KEY = 'ba6';
+const PENDING_SYNC_KEY = 'ba6_pending_sync';
 
 export interface LeaderboardRow {
   uid: string;
@@ -53,9 +61,50 @@ export function persistLocalSave(data: PlayerSaveData): void {
   }
 }
 
-export async function signInWithGoogle(): Promise<User> {
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
+export function hasPendingCloudSync(): boolean {
+  try {
+    return localStorage.getItem(PENDING_SYNC_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markCloudSyncPending(pending: boolean): void {
+  try {
+    if (pending) {
+      localStorage.setItem(PENDING_SYNC_KEY, '1');
+    } else {
+      localStorage.removeItem(PENDING_SYNC_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function signInWithGoogle(): Promise<User | null> {
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return cred.user;
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code || '';
+    if (
+      isCapacitorNative() &&
+      (code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment')
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function completePendingAuthRedirect(): Promise<void> {
+  try {
+    await getRedirectResult(auth);
+  } catch {
+    // Ignore transient or offline redirect completion errors
+  }
 }
 
 export async function signOutUser(): Promise<void> {
@@ -214,3 +263,22 @@ export async function fetchLeaderboard(maxRows = 12): Promise<LeaderboardRow[]> 
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
+
+export async function flushPendingCloudSave(
+  user: User,
+  localData: PlayerSaveData
+): Promise<{ synced: boolean; data: PlayerSaveData }> {
+  if (!hasPendingCloudSync()) {
+    return { synced: false, data: localData };
+  }
+  try {
+    const merged = await loadOrCreateCloudProfile(user, localData);
+    await saveCloudProfile(user.uid, merged);
+    markCloudSyncPending(false);
+    return { synced: true, data: merged };
+  } catch {
+    markCloudSyncPending(true);
+    return { synced: false, data: localData };
+  }
+}
+

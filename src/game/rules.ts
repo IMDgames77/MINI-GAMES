@@ -1152,5 +1152,53 @@ export function shouldPromptAppUpdate(params: {
   return false;
 }
 
+export const DEFAULT_OTA_ORIGIN =
+  'https://ais-pre-zhr2z73iphbm66nsld2rkf-722492838451.europe-west3.run.app';
+
+export function resolveOtaVersionUrl(params: {
+  isNative: boolean;
+  otaOrigin?: string | null;
+}): string {
+  if (!params.isNative) {
+    return '/version.json';
+  }
+  const cleanOrigin = (params.otaOrigin || DEFAULT_OTA_ORIGIN).trim().replace(/\/+$/, '');
+  return `${cleanOrigin}/version.json`;
+}
+
+export function shouldDownloadCapacitorOta(params: {
+  isNative: boolean;
+  localVersion: string;
+  localBuildId?: string;
+  remoteVersion?: string | null;
+  remoteBuildId?: string | null;
+  bundleUrl?: string | null;
+  alreadyDownloadedVersion?: string | null;
+}): boolean {
+  if (!params.isNative) return false;
+  const url = (params.bundleUrl || '').trim();
+  if (!url.startsWith('https://')) return false;
+  const hasNewer = shouldPromptAppUpdate({
+    localVersion: params.localVersion,
+    remoteVersion: params.remoteVersion,
+    localBuildId: params.localBuildId,
+    remoteBuildId: params.remoteBuildId,
+    swWaiting: false,
+  });
+  if (!hasNewer) return false;
+  const targetId = (params.remoteBuildId || params.remoteVersion || '').trim();
+  if (targetId && params.alreadyDownloadedVersion === targetId) return false;
+  return true;
+}
+
+export function shouldFlushPendingCloudSync(params: {
+  dirty: boolean;
+  isOnline: boolean;
+  isSignedIn: boolean;
+}): boolean {
+  return Boolean(params.dirty && params.isOnline && params.isSignedIn);
+}
+
+
 
 

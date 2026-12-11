@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import { APP_VERSION, shouldPromptAppUpdate } from '../game/rules';
+import {
+  APP_VERSION,
+  DEFAULT_OTA_ORIGIN,
+  resolveOtaVersionUrl,
+  shouldDownloadCapacitorOta,
+  shouldPromptAppUpdate,
+} from '../game/rules';
+import {
+  activateNativeOtaBundle,
+  downloadNativeOtaBundle,
+  fetchRemoteVersionManifest,
+  isCapacitorNative,
+} from '../native/capacitorBridge';
 
 type Listener = () => void;
 
@@ -9,6 +21,8 @@ let swUpdateFn: ((reloadPage?: boolean) => Promise<void>) | null = null;
 let swWaitingState = false;
 let remoteVersionState: string | null = null;
 let remoteBuildIdState: string | null = null;
+let downloadedBundleIdState: string | null = null;
+let downloadedBundleKeyState: string | null = null;
 let updateAvailableState = false;
 let checkingState = false;
 
@@ -16,14 +30,21 @@ function notifyAll() {
   listeners.forEach((fn) => fn());
 }
 
+function getLocalBuildId(): string {
+  return typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'dev';
+}
+
+function getOtaOrigin(): string {
+  return typeof __OTA_ORIGIN__ !== 'undefined' ? __OTA_ORIGIN__ : DEFAULT_OTA_ORIGIN;
+}
+
 function recomputeUpdateFlag() {
-  const localBuildId = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'dev';
   updateAvailableState = shouldPromptAppUpdate({
     localVersion: APP_VERSION,
     remoteVersion: remoteVersionState,
-    localBuildId,
+    localBuildId: getLocalBuildId(),
     remoteBuildId: remoteBuildIdState,
-    swWaiting: swWaitingState,
+    swWaiting: swWaitingState || Boolean(downloadedBundleIdState),
   });
 }
 
@@ -46,17 +67,45 @@ export async function checkAppUpdatesNow(): Promise<{ hasUpdate: boolean; versio
   checkingState = true;
   notifyAll();
   try {
-    if (swRegistration) {
+    const isNative = isCapacitorNative();
+    if (!isNative && swRegistration) {
       await swRegistration.update().catch(() => {});
       if (swRegistration.waiting) {
         swWaitingState = true;
       }
     }
-    const res = await fetch(`/version.json?t=${Date.now()}`, { cache: 'no-store' });
-    if (res.ok) {
-      const data = (await res.json()) as { version?: string; buildId?: string };
-      remoteVersionState = data.version || null;
-      remoteBuildIdState = data.buildId || null;
+
+    const versionUrl = resolveOtaVersionUrl({
+      isNative,
+      otaOrigin: getOtaOrigin(),
+    });
+    const manifest = await fetchRemoteVersionManifest(versionUrl);
+    if (manifest) {
+      remoteVersionState = manifest.version || null;
+      remoteBuildIdState = manifest.buildId || null;
+
+      if (
+        shouldDownloadCapacitorOta({
+          isNative,
+          localVersion: APP_VERSION,
+          localBuildId: getLocalBuildId(),
+          remoteVersion: remoteVersionState,
+          remoteBuildId: remoteBuildIdState,
+          bundleUrl: manifest.bundleUrl,
+          alreadyDownloadedVersion: downloadedBundleKeyState,
+        }) &&
+        manifest.bundleUrl
+      ) {
+        const versionTag = (remoteBuildIdState || remoteVersionState || APP_VERSION).trim();
+        const bundleId = await downloadNativeOtaBundle({
+          url: manifest.bundleUrl.trim(),
+          version: versionTag,
+        });
+        if (bundleId) {
+          downloadedBundleIdState = bundleId;
+          downloadedBundleKeyState = versionTag;
+        }
+      }
     }
   } catch {
     // Offline or transient network error — keep silent
@@ -70,11 +119,15 @@ export async function checkAppUpdatesNow(): Promise<{ hasUpdate: boolean; versio
 
 export async function applyAppUpdateNow(): Promise<void> {
   try {
-    if (swUpdateFn) {
+    if (downloadedBundleIdState && isCapacitorNative()) {
+      const switched = await activateNativeOtaBundle(downloadedBundleIdState);
+      if (switched) return;
+    }
+    if (swUpdateFn && !isCapacitorNative()) {
       await swUpdateFn(true);
     }
   } catch {
-    // Fallback to hard reload below
+    // Fallback to reload below
   }
   window.location.reload();
 }
@@ -85,6 +138,9 @@ export function useAppUpdate() {
   useEffect(() => {
     const onChange = () => setTick((n) => n + 1);
     listeners.add(onChange);
+
+    // Initial background check when connected
+    void checkAppUpdatesNow();
 
     const onVisibility = () => {
       if (!document.hidden) {

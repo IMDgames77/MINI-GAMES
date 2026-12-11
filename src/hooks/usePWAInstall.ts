@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isCapacitorNative } from '../native/capacitorBridge';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -15,6 +16,7 @@ export function usePWAInstall() {
     const computeInstalled = () => {
       const doc = document as Document & { webkitFullscreenElement?: Element | null };
       return (
+        isCapacitorNative() ||
         window.matchMedia('(display-mode: fullscreen)').matches ||
         window.matchMedia('(display-mode: standalone)').matches ||
         (window.navigator as unknown as { standalone?: boolean }).standalone === true ||

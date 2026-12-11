@@ -20,13 +20,24 @@ import { useFullscreen } from './hooks/useFullscreen';
 import { useGamepadUI } from './hooks/useGamepadUI';
 import { auth } from './firebase/config';
 import {
+  completePendingAuthRedirect,
+  flushPendingCloudSave,
+  hasPendingCloudSync,
   loadLocalSave,
   loadOrCreateCloudProfile,
+  markCloudSyncPending,
   persistLocalSave,
   saveCloudProfile,
   signInWithGoogle,
   signOutUser,
 } from './firebase/storage';
+import {
+  applyNativeImmersiveLandscape,
+  exitNativeApp,
+  getNativeNetworkConnected,
+  isCapacitorNative,
+  registerNativeShellListeners,
+} from './native/capacitorBridge';
 import { sfx } from './game/audio';
 import { BeanArenaEngine } from './game/engine';
 import { getConnectedGamepadsList } from './game/gamepad';
@@ -52,6 +63,7 @@ import {
   recordChallengeEventWithDiff,
   replaceDailyChallenge,
   sanitizeSaveData,
+  shouldFlushPendingCloudSync,
   type GameMode,
   type PlayerSaveData,
   type ShopCategory,
@@ -139,6 +151,13 @@ function BeanArenaApp() {
   const { isFullscreen, isStandalone, canToggleFullscreen, enterFullscreen, toggleFullscreen } = useFullscreen();
   const { appVersion, updateAvailable, checking: checkingUpdate, checkForUpdates, applyUpdate } = useAppUpdate();
 
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const isOnlineRef = useRef<boolean>(isOnline);
+  isOnlineRef.current = isOnline;
+  const lastRootBackRef = useRef<number>(0);
+
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<BeanArenaEngine | null>(null);
@@ -175,15 +194,32 @@ function BeanArenaApp() {
       engineRef.current?.notifySaveChanged(next, options?.preview);
 
       const currentUser = userRef.current;
+      const attemptCloudWrite = async (dataToSave: PlayerSaveData) => {
+        if (!currentUser) return;
+        if (!isOnlineRef.current) {
+          markCloudSyncPending(true);
+          return;
+        }
+        try {
+          await saveCloudProfile(currentUser.uid, dataToSave);
+          markCloudSyncPending(false);
+        } catch {
+          markCloudSyncPending(true);
+        }
+      };
+
       if (currentUser) {
         if (cloudDebounceRef.current) window.clearTimeout(cloudDebounceRef.current);
         if (options?.debounceCloud) {
           cloudDebounceRef.current = window.setTimeout(() => {
-            void saveCloudProfile(currentUser.uid, saveRef.current).catch(() => {});
+            void attemptCloudWrite(saveRef.current);
           }, 900);
         } else {
-          void saveCloudProfile(currentUser.uid, next).catch(() => {});
+          void attemptCloudWrite(next);
         }
+      } else {
+        // Track offline/guest progress so if player logs in later it syncs cleanly
+        markCloudSyncPending(true);
       }
       return next;
     },
@@ -521,29 +557,132 @@ function BeanArenaApp() {
     };
   }, [showBanner, showQuestToast, syncSave]);
 
-  // Firebase Auth sync
+  // Firebase Auth sync & automatic offline -> online cloud reconciliation
   useEffect(() => {
+    void completePendingAuthRedirect();
+
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
-      if (nextUser) {
+      if (nextUser && isOnlineRef.current) {
         try {
+          const hadPending = hasPendingCloudSync();
           const cloudData = await loadOrCreateCloudProfile(nextUser, saveRef.current);
           const daily = applyDailyInit(cloudData);
           saveRef.current = daily.data;
           setSave(daily.data);
           persistLocalSave(daily.data);
+          markCloudSyncPending(false);
           sfx.setEnabled(Boolean(daily.data.snd));
           engineRef.current?.notifySaveChanged(daily.data);
+          if (hadPending) {
+            window.dispatchEvent(new Event('ba-cloud-synced'));
+          }
           if (daily.dailyBonus > 0) {
             showBanner(`مكافأة الدخول اليومي +${daily.dailyBonus} عملة!`);
           }
         } catch (err) {
+          markCloudSyncPending(true);
           console.error('Cloud profile load failed:', err);
         }
       }
     });
     return () => unsub();
   }, [showBanner]);
+
+  // Network connectivity listener & auto-flush pending cloud saves on reconnect
+  useEffect(() => {
+    const handleConnectivity = async (connected: boolean) => {
+      setIsOnline(connected);
+      isOnlineRef.current = connected;
+      if (
+        shouldFlushPendingCloudSync({
+          dirty: hasPendingCloudSync(),
+          isOnline: connected,
+          isSignedIn: Boolean(userRef.current),
+        }) &&
+        userRef.current
+      ) {
+        const res = await flushPendingCloudSave(userRef.current, saveRef.current);
+        if (res.synced) {
+          saveRef.current = res.data;
+          setSave(res.data);
+          engineRef.current?.notifySaveChanged(res.data);
+          window.dispatchEvent(new Event('ba-cloud-synced'));
+        }
+      }
+    };
+
+    void getNativeNetworkConnected().then((connected) => {
+      void handleConnectivity(connected);
+    });
+
+    const onOnline = () => void handleConnectivity(true);
+    const onOffline = () => void handleConnectivity(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    const removeNative = registerNativeShellListeners({
+      onNetworkChange: (connected) => {
+        void handleConnectivity(connected);
+      },
+      onAppActiveChange: (isActive) => {
+        if (!isActive) {
+          sfx.setBackgroundSuspended(true);
+          engineRef.current?.clearHeldInputs();
+          if (modeRef.current !== 'LOBBY' && !pausedRef.current && !matchResultRef.current) {
+            setPaused(true);
+            engineRef.current?.setPaused(true);
+          }
+        } else {
+          sfx.setBackgroundSuspended(false);
+          void applyNativeImmersiveLandscape();
+          void checkForUpdates();
+        }
+      },
+      onBackButton: () => {
+        if (loadingVisibleRef.current) return;
+        if (activeModalRef.current) {
+          sfx.click();
+          setActiveModal(null);
+          return;
+        }
+        if (matchResultRef.current) {
+          sfx.click();
+          returnToLobby();
+          return;
+        }
+        if (modeRef.current !== 'LOBBY') {
+          const curHud = hudRef.current;
+          if (curHud?.mode === 'LONEWOLF' && curHud.shopOpen && engineRef.current) {
+            sfx.click();
+            engineRef.current.input.justPressed.toggleShop = true;
+            return;
+          }
+          if (!pausedRef.current) {
+            sfx.click();
+            togglePause();
+          } else {
+            sfx.click();
+            returnToLobby();
+          }
+          return;
+        }
+        const now = Date.now();
+        if (now - lastRootBackRef.current < 2200) {
+          void exitNativeApp();
+        } else {
+          lastRootBackRef.current = now;
+          showBanner('اضغط رجوع مرة أخرى للخروج من اللعبة');
+        }
+      },
+    });
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      removeNative();
+    };
+  }, [checkForUpdates, returnToLobby, showBanner, togglePause]);
 
   // Vault camera & non-3D Lobby modal suspension sync
   useEffect(() => {
@@ -562,8 +701,10 @@ function BeanArenaApp() {
     }
   }, [activeModal, mode]);
 
-  // Android Hardware / System Back Button interception (close modals or pause/exit match cleanly)
+  // Browser Hardware / System Back Button interception (for PWA / mobile Web browsers)
   useEffect(() => {
+    if (isCapacitorNative()) return;
+
     const pushBackTrap = () => {
       try {
         const st = window.history.state as { arenaBackGuard?: boolean } | null;
@@ -1281,7 +1422,7 @@ function BeanArenaApp() {
         onReturnToLobby={returnToLobby}
       />
 
-      <OfflineIndicator />
+      <OfflineIndicator isOnline={isOnline} />
 
       {mode === 'LOBBY' && updateAvailable && !activeModal && (
         <button

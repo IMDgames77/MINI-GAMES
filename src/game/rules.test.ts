@@ -18,6 +18,7 @@ import {
   countClaimableRewards,
   createDefaultSaveData,
   DEFAULT_CONTROLLER_CFG,
+  DEFAULT_OTA_ORIGIN,
   equipShopItem,
   formatTimerMMSS,
   getLevelInfo,
@@ -30,8 +31,11 @@ import {
   recordChallengeEvent,
   recordChallengeEventWithDiff,
   replaceDailyChallenge,
+  resolveOtaVersionUrl,
   resolveSoccerGoal,
   sanitizeSaveData,
+  shouldDownloadCapacitorOta,
+  shouldFlushPendingCloudSync,
   shouldPromptAppUpdate,
   SKINS,
   SOCCER_QUICK_CHATS,
@@ -44,6 +48,11 @@ import {
   resolveJumpPadHit,
   SpatialColliderGrid,
 } from './shooterArena.ts';
+import {
+  patchAndroidManifestXml,
+  patchMainActivityJava,
+  patchStylesXml,
+} from '../../scripts/configure-android.mjs';
 
 test('createDefaultSaveData and sanitizeSaveData enforce bounds and defaults', () => {
   const def = createDefaultSaveData('فاصوليا 1', '2026-12-08');
@@ -583,4 +592,112 @@ test('instant quest completion diffing, Claim All, and Quick Bounties (max 3/day
   // Next day resets refreshes back to 3
   const nextDay = applyDailyInit(cur, '2026-12-11', '2026-12-10');
   assert.equal(nextDay.data.ch.r, MAX_DAILY_MISSION_REFRESHES);
+});
+
+test('Hybrid Offline/Online cloud sync & Capacitor live OTA resolution logic', () => {
+  assert.equal(resolveOtaVersionUrl({ isNative: false }), '/version.json');
+  assert.equal(
+    resolveOtaVersionUrl({ isNative: true }),
+    `${DEFAULT_OTA_ORIGIN}/version.json`
+  );
+  assert.equal(
+    resolveOtaVersionUrl({ isNative: true, otaOrigin: 'https://example.com///' }),
+    'https://example.com/version.json'
+  );
+
+  // Native OTA download only fires on valid HTTPS bundleUrl + newer version/buildId + not already downloaded
+  assert.equal(
+    shouldDownloadCapacitorOta({
+      isNative: true,
+      localVersion: '2.4.0',
+      localBuildId: 'b-1',
+      remoteVersion: '2.5.0',
+      remoteBuildId: 'b-2',
+      bundleUrl: 'https://cdn.example.com/ota.zip',
+      alreadyDownloadedVersion: null,
+    }),
+    true
+  );
+  assert.equal(
+    shouldDownloadCapacitorOta({
+      isNative: true,
+      localVersion: '2.4.0',
+      localBuildId: 'b-1',
+      remoteVersion: '2.5.0',
+      remoteBuildId: 'b-2',
+      bundleUrl: 'https://cdn.example.com/ota.zip',
+      alreadyDownloadedVersion: 'b-2',
+    }),
+    false
+  );
+  assert.equal(
+    shouldDownloadCapacitorOta({
+      isNative: false,
+      localVersion: '2.4.0',
+      remoteVersion: '2.5.0',
+      bundleUrl: 'https://cdn.example.com/ota.zip',
+    }),
+    false
+  );
+  assert.equal(
+    shouldDownloadCapacitorOta({
+      isNative: true,
+      localVersion: '2.4.0',
+      remoteVersion: '2.5.0',
+      bundleUrl: '',
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldFlushPendingCloudSync({ dirty: true, isOnline: true, isSignedIn: true }),
+    true
+  );
+  assert.equal(
+    shouldFlushPendingCloudSync({ dirty: true, isOnline: false, isSignedIn: true }),
+    false
+  );
+  assert.equal(
+    shouldFlushPendingCloudSync({ dirty: false, isOnline: true, isSignedIn: true }),
+    false
+  );
+});
+
+test('configure-android patchers enforce landscape orientation, permissions, and immersive sticky fullscreen', () => {
+  const sampleManifest = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:allowBackup="true">
+        <activity android:name=".MainActivity" android:label="Bean Arena">
+        </activity>
+    </application>
+</manifest>`;
+  const patchedManifest = patchAndroidManifestXml(sampleManifest);
+  assert.match(patchedManifest, /android:screenOrientation="sensorLandscape"/);
+  assert.match(patchedManifest, /android:hardwareAccelerated="true"/);
+  assert.match(patchedManifest, /android\.permission\.INTERNET/);
+  assert.match(patchedManifest, /android\.permission\.ACCESS_NETWORK_STATE/);
+  assert.match(patchedManifest, /android\.permission\.VIBRATE/);
+  // Idempotent on second run
+  assert.equal(patchAndroidManifestXml(patchedManifest), patchedManifest);
+
+  const sampleJava = `package com.beanarena3d.game;
+import com.getcapacitor.BridgeActivity;
+public class MainActivity extends BridgeActivity {}`;
+  const patchedJava = patchMainActivityJava(sampleJava);
+  assert.match(patchedJava, /WindowInsetsControllerCompat/);
+  assert.match(patchedJava, /LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES/);
+  assert.match(patchedJava, /BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE/);
+  assert.equal(patchMainActivityJava(patchedJava), patchedJava);
+
+  const sampleStyles = `<resources>
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="windowNoTitle">true</item>
+    </style>
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+    </style>
+</resources>`;
+  const patchedStyles = patchStylesXml(sampleStyles);
+  assert.equal((patchedStyles.match(/android:windowFullscreen">true/g) || []).length, 2);
+  assert.match(patchedStyles, /#0b1020/);
+  assert.equal(patchStylesXml(patchedStyles), patchedStyles);
 });

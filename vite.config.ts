@@ -21,10 +21,15 @@ function readAppVersion(): string {
 export default defineConfig(({command}) => {
   const appVersion = readAppVersion();
   const buildId = command === 'build' ? `b-${Date.now().toString(36)}` : 'dev';
+  const otaOrigin =
+    process.env.VITE_OTA_ORIGIN ||
+    'https://ais-pre-zhr2z73iphbm66nsld2rkf-722492838451.europe-west3.run.app';
+  const otaBundleUrl = process.env.VITE_OTA_BUNDLE_URL || '';
 
   return {
     define: {
       __APP_BUILD_ID__: JSON.stringify(buildId),
+      __OTA_ORIGIN__: JSON.stringify(otaOrigin),
     },
     plugins: [
       react(),
@@ -142,7 +147,14 @@ export default defineConfig(({command}) => {
           server.middlewares.use('/version.json', (_req, res) => {
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             res.setHeader('Cache-Control', 'no-store');
-            res.end(JSON.stringify({version: readAppVersion(), buildId: 'dev'}));
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.end(
+              JSON.stringify({
+                version: readAppVersion(),
+                buildId: 'dev',
+                ...(otaBundleUrl ? {bundleUrl: otaBundleUrl} : {}),
+              })
+            );
           });
         },
         writeBundle() {
@@ -150,7 +162,11 @@ export default defineConfig(({command}) => {
           if (fs.existsSync(distDir)) {
             fs.writeFileSync(
               path.join(distDir, 'version.json'),
-              JSON.stringify({version: appVersion, buildId}),
+              JSON.stringify({
+                version: appVersion,
+                buildId,
+                ...(otaBundleUrl ? {bundleUrl: otaBundleUrl} : {}),
+              }),
               'utf-8'
             );
           }
